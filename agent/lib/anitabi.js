@@ -20,15 +20,18 @@ export function parseSearch(value) {
   if (!Number.isSafeInteger(item.id) || item.id <= 0 || !(item.name_cn || item.name)) throw new Error('作品搜索返回格式无效');
   return { id: item.id, work: String(item.name_cn || item.name) };
 }
-export function parsePoints(value, work) {
+function hasGeo(point) { return Array.isArray(point.geo) && validCoords(point.geo[0], point.geo[1]); }
+export function parsePoints(value, work, coordinates) {
   if (!Array.isArray(value)) throw new Error('点位资料格式无效');
   const spots = [];
   for (let i = 0; i < value.length; i++) {
     const p = value[i];
-    if (!p || p.id == null || !Array.isArray(p.geo) || !validCoords(p.geo[0], p.geo[1]) || !imageURL(p.image)) continue;
+    if (!p || p.id == null || !imageURL(p.image)) continue;
+    const geo = hasGeo(p) ? p.geo : coordinates && coordinates.get(String(p.id));
+    if (!geo) continue;
     spots.push({ id: 'anitabi-' + work.id + '-' + p.id, bangumiId: work.id, work: work.work, scene: String(p.cn || p.name || '未命名场景'),
       ep: p.ep == null ? '' : String(p.ep), time: Number.isFinite(Number(p.s)) ? Number(p.s) : 0,
-      lat: p.geo[0], lng: p.geo[1], image: imageURL(p.image), origin: String(p.origin || 'Anitabi 贡献者'), originURL: String(p.originURL || '') });
+      lat: geo[0], lng: geo[1], image: imageURL(p.image), origin: String(p.origin || 'Anitabi 贡献者'), originURL: String(p.originURL || '') });
   }
   if (value.length && !spots.length) throw new Error('点位资料没有有效坐标或缩略图');
   return spots;
@@ -67,29 +70,45 @@ export function createCatalog(store, network, now) {
     async load(id, force) {
       const key = 'seichi.points.' + id;
       const raw = store.get(key, null);
-      const cache = raw && raw.version === 2 && (raw.source === 'Anitabi' || raw.source === 'GitHub 备份') && Number.isFinite(raw.at) && Array.isArray(raw.spots) && raw.spots.every(p => p && p.bangumiId === id && validCoords(p.lat, p.lng) && imageURL(p.image) && imageURL(p.image) === p.image) ? raw : null;
-      if (cache && !force && now() - cache.at <= (cache.source === 'GitHub 备份' ? BACKUP_TTL : CACHE_TTL)) {
+      const cache = raw && raw.version === 3 && (raw.source === 'Anitabi' || raw.source === 'GitHub 备份' || raw.source === 'Anitabi + 备份坐标') && Number.isFinite(raw.at) && Array.isArray(raw.spots) && raw.spots.every(p => p && p.bangumiId === id && validCoords(p.lat, p.lng) && imageURL(p.image) && imageURL(p.image) === p.image) ? raw : null;
+      if (cache && !force && now() - cache.at <= (cache.source === 'Anitabi' ? CACHE_TTL : BACKUP_TTL)) {
         console.log('点位路径：' + cache.source + '缓存');
-        return { spots: cache.spots, source: cache.source === 'GitHub 备份' ? 'GitHub 备份（缓存）' : '缓存', error: '' };
+        return { spots: cache.spots, source: cache.source === 'Anitabi' ? '缓存' : cache.source + '（缓存）', error: '' };
       }
       const save = (spots, source, error) => {
-        const data = { version: 2, at: now(), source, spots };
+        const data = { version: 3, at: now(), source, spots };
         let saved = store.set(key, data);
         if (!saved) { clearOutlines(store); saved = store.set(key, data); }
         return { spots, source, error: error + (saved ? '' : (error ? '；' : '') + '点位已加载，但本地缓存未保存') };
       };
+      const readBackup = () => network.request('https://raw.githubusercontent.com/Xmader/anitabi_backup/master/data/anime/' + id + '.json', {}, '', 20000);
+      const fallback = error => ({ spots: cache ? cache.spots : [], source: cache ? '过期缓存（' + cache.source + '）' : '内置点位', error });
       let apiError;
       try {
         const meta = parseBangumi(await network.request('https://api.anitabi.cn/bangumi/' + id + '/lite'));
         if (meta.id !== id) throw new Error('作品编号与返回资料不一致');
-        const spots = parsePoints(await network.request('https://api.anitabi.cn/bangumi/' + id + '/points/detail?haveImage=true'), meta);
+        const detail = await network.request('https://api.anitabi.cn/bangumi/' + id + '/points/detail?haveImage=true');
+        if (Array.isArray(detail) && detail.some(p => p && p.id != null && imageURL(p.image) && !hasGeo(p))) {
+          try {
+            const backup = await readBackup();
+            if (!backup || backup.id !== id || !Array.isArray(backup.points)) throw new Error('备份作品编号或点位资料格式无效');
+            const coordinates = new Map();
+            for (const p of backup.points) if (p && p.id != null && validCoords(p.lat, p.lng)) coordinates.set(String(p.id), [p.lat, p.lng]);
+            const spots = parsePoints(detail, meta, coordinates);
+            const merged = detail.some(p => p && p.id != null && imageURL(p.image) && !hasGeo(p) && coordinates.has(String(p.id)));
+            return save(spots, merged ? 'Anitabi + 备份坐标' : 'Anitabi', '');
+          } catch (e) {
+            return fallback('接口没有坐标，备份也没读到：' + e.message);
+          }
+        }
+        const spots = parsePoints(detail, meta);
         return save(spots, 'Anitabi', '');
       } catch (e) {
         apiError = 'Anitabi：' + e.message;
         if (e.message === '请求已取消') return { spots: cache ? cache.spots : [], source: cache ? '过期缓存' : '内置点位', error: apiError };
       }
       try {
-        const spots = parseBackup(await network.request('https://raw.githubusercontent.com/Xmader/anitabi_backup/master/data/anime/' + id + '.json', {}, '', 20000), id);
+        const spots = parseBackup(await readBackup(), id);
         return save(spots, 'GitHub 备份', apiError + '；已改用 GitHub 备份');
       } catch (e) {
         const error = apiError + '；GitHub 备份：' + e.message;

@@ -57,6 +57,7 @@ export default {
     this._pack = pack.slice(); this._remote = {}; this._demo = null;
     this._position = null; this._accuracies = []; this._sampleCount = 0; this._best = Infinity; this._geoError = ''; this._lastGeoError = '';
     this._selected = 0; this._offset = 0; this._hasMoved = false; this._active = null; this._outline = null;
+    this._lastListActionAt = -Infinity;
     this._outlineToken = 0; this._loadToken = 0; this._cardTimer = null; this._photoTimer = null; this._ticker = null;
     this._tap = createActionGuard(Date.now, TAP_GUARD_MS); this._swipe = createActionGuard(Date.now, SWIPE_GUARD_MS);
     this._temple = createTempleInput({ now: Date.now, schedule: setTimeout, cancel: clearTimeout,
@@ -179,7 +180,7 @@ export default {
     const nearest = this._proximity.update(this._position);
     this.restoreSelection(anchor);
     this.renderList();
-    if (this.data.screen === 'list' && nearest) this.openSpot(nearest.spot, true);
+    if (this.data.screen === 'list' && nearest && Date.now() - this._lastListActionAt >= 10000) this.openSpot(nearest.spot, true);
     else if (this.data.screen === 'outline' && this._active) this.updateCard();
   },
   refreshStatus() {
@@ -219,10 +220,11 @@ export default {
     if (!this._visible || !this._tap()) return;
     if (this.data.screen === 'outline') { this.capture(); return; }
     if (this.data.screen === 'diagnostic') return;
+    this._lastListActionAt = Date.now();
     const entries = this.listEntries(), entry = entries[this._selected];
     if (entry) { this.openSpot(entry.spot, false); return; }
     const action = this._selected - entries.length;
-    if (action === 0) { this.placeDemo(); if (this._position) this.evaluatePosition(); }
+    if (action === 0) { this.placeDemo(); if (this._position) this.openSpot(this._demo, false); }
     else if (action === 1) { this.refreshStatus(); this.setData({ screen: 'diagnostic' }); }
     else if (action === 2) {
       const preview = !this.data.preview; const saved = this._store.set('seichi.preview', preview);
@@ -233,6 +235,7 @@ export default {
   move(delta) {
     if (!this._visible || !this._swipe()) return;
     if (this.data.screen === 'list') {
+      this._lastListActionAt = Date.now();
       this._hasMoved = true;
       const count = this.listEntries().length + 5;
       this._selected = (this._selected + delta + count) % count; this.renderList();
@@ -320,7 +323,10 @@ export default {
     if (Number.isInteger(this._photoTimer) && this._photoTimer >= 0) clearTimeout(this._photoTimer); this._photoTimer = null;
   },
   back() {
-    if (this.data.screen === 'outline' && this._active) this._proximity.dismiss(this._active.spot.id);
+    if (this.data.screen === 'outline' && this._active) {
+      for (const entry of this._proximity.entries) if (entry.inside) entry.dismissed = true;
+      this._proximity.dismiss(this._active.spot.id);
+    }
     this._outlineToken++; if (Number.isInteger(this._cardTimer) && this._cardTimer >= 0) clearTimeout(this._cardTimer); this._cardTimer = null;
     this.clearPhotoTimer();
     this._temple.dispose(); this._active = null; this._outline = null;
