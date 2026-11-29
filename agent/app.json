@@ -1,0 +1,8 @@
+{
+  "pages": ["pages/pilgrim/index"],
+  "permissions": ["GEOLOCATION", "CAMERA"],
+  "window": {
+    "navigationBarTitleText": "圣地巡礼打卡",
+    "navigationBarBackgroundColor": "#000000"
+  }
+}
